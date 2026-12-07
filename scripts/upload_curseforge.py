@@ -63,6 +63,19 @@ def verify_package(directory, version):
     return package, game_version
 
 
+class RequestFailed(ValueError):
+    """A CurseForge request that failed: `status` the HTTP code (None when none came back), `curl` curl's exit code."""
+
+    def __init__(self, message, status, curl):
+        super().__init__(message)
+        self.status, self.curl = status, curl
+
+    def never_arrived(self):
+        """True when the request surely did not create a file: curl could not resolve or connect (6, 7), or
+        CurseForge refused it (4xx). A timeout, a 5xx or a broken answer may hide an upload that happened."""
+        return self.curl in (6, 7) or (self.status is not None and 400 <= self.status < 500)
+
+
 def curseforge_request(path, token, directory, *arguments):
     response = directory / "curseforge-response.json"
     # The token goes through stdin as a header file: never in the URL, the command line or the log.
@@ -71,13 +84,22 @@ def curseforge_request(path, token, directory, *arguments):
         "--output", str(response), "--write-out", "%{http_code}", *arguments, f"{CURSEFORGE}{path}",
     ], input=f"X-Api-Token: {token}\n", text=True, capture_output=True)
     if result.returncode or not re.fullmatch(r"2\d\d", result.stdout):
-        status = result.stdout if re.fullmatch(r"\d{3}", result.stdout) else "unavailable"
-        raise ValueError(f"CurseForge request {path} failed (HTTP {status}, curl exit {result.returncode}).")
-    return json.loads(response.read_text(encoding="utf-8"))
+        status = int(result.stdout) if re.fullmatch(r"\d{3}", result.stdout) else None
+        reason = ""
+        if response.exists():  # CurseForge's own answer (it never holds the token), cut short and on one line
+            reason = " ".join(response.read_text(encoding="utf-8", errors="replace").split())[:300]
+        raise RequestFailed(f"CurseForge request {path} failed (HTTP {status or 'unavailable'}, curl exit "
+                            f"{result.returncode}){': ' + reason if reason else ''}.", status, result.returncode)
+    try:
+        return json.loads(response.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as error:
+        raise ValueError(f"CurseForge answered {path} with something that is not JSON ({error}).")
 
 
 def resolve_version(versions, name):
     """The one CurseForge game version id whose name is `name` (e.g. 1.60.1)."""
+    if not (isinstance(versions, list) and all(isinstance(entry, dict) for entry in versions)):
+        raise ValueError("CurseForge's game version list is not a list of versions.")
     matches = [entry.get("id") for entry in versions if entry.get("name") == name]
     if len(matches) != 1 or type(matches[0]) is not int or matches[0] <= 0:
         raise ValueError(f"CurseForge must list exactly one game version named {name} (found {len(matches)}).")
@@ -92,6 +114,19 @@ def metadata(release, version, beta, version_id):
         "gameVersions": [version_id],
         "releaseType": "beta" if beta else "release",
     }
+
+
+def reserved(repository, tag):
+    """True when the tag's upload reservation already exists (uploaded, or attempted with an unknown outcome)."""
+    return subprocess.run(["gh", "api", f"repos/{repository}/git/ref/tags/curseforge-upload/{tag}"],
+                          capture_output=True).returncode == 0
+
+
+def release_reservation(repository, tag):
+    """Drop the reservation of an upload that surely never arrived, so a re-run may try again."""
+    result = subprocess.run(["gh", "api", "--method", "DELETE",
+                             f"repos/{repository}/git/refs/tags/curseforge-upload/{tag}"], capture_output=True)
+    return result.returncode == 0
 
 
 def reserve_upload(repository, tag):
@@ -142,12 +177,20 @@ def main():
             print(json.dumps(payload, indent=2))
             if not token:
                 print(f"::warning::{SECRET} is not set: a real run would fail before uploading.")
+            if reserved(repository, tag):
+                print(f"::warning::{tag} is already reserved (curseforge-upload/{tag}): a real run would stop there.")
             return
         meta = directory / "metadata.json"
         meta.write_text(json.dumps(payload), encoding="utf-8")
         reserve_upload(repository, tag)
-        result = curseforge_request(f"/projects/{project}/upload-file", token, directory,
-                                    "--form", f"metadata=<{meta}", "--form", f"file=@{package}")
+        try:
+            result = curseforge_request(f"/projects/{project}/upload-file", token, directory,
+                                        "--form", f"metadata=<{meta}", "--form", f"file=@{package}")
+        except RequestFailed as error:
+            if error.never_arrived() and release_reservation(repository, tag):
+                raise ValueError(f"{error} Nothing was uploaded; the reservation is released, so a re-run may retry.")
+            raise ValueError(f"{error} The outcome is unknown: curseforge-upload/{tag} stays. Check the project's "
+                             "files on CurseForge before deleting it to retry.")
         file_id = result.get("id")
         if type(file_id) is not int or file_id <= 0:
             raise ValueError("CurseForge returned no file id. Check the project before retrying.")

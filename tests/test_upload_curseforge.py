@@ -97,7 +97,7 @@ class Main(unittest.TestCase):
     ENV = {"RELEASE_TAG": "v0.1.1", "GITHUB_REPOSITORY": "EbonHold-Labs/NAG-Consumables-pub",
            "GITHUB_SHA": "a" * 40, "CURSEFORGE_PROJECT_ID": "1859591"}
 
-    def run_main(self, env, curl_answers=None):
+    def run_main(self, env, curl_answers=None, ref_exists=False):
         calls = []
         release = {"tag_name": "v0.1.1", "draft": False, "published_at": "2026-12-07T20:26:00Z",
                    "prerelease": False, "body": "## 0.1.1\n- fixes"}
@@ -111,19 +111,27 @@ class Main(unittest.TestCase):
             if args[:3] == ["gh", "release", "download"]:
                 make_release(Path(args[args.index("--dir") + 1]))
                 return subprocess.CompletedProcess(args, 0, "", "")
+            if args[:2] == ["gh", "api"] and "/git/ref/tags/" in args[2]:  # the reservation lookup
+                return subprocess.CompletedProcess(args, 0 if ref_exists else 1, "", "")
             if args[0] == "curl":
-                body, code = (curl_answers or {})[args[-1].rsplit("/api", 1)[1]]
-                Path(args[args.index("--output") + 1]).write_text(json.dumps(body), encoding="utf-8")
+                answer = (curl_answers or {})[args[-1].rsplit("/api", 1)[1]]
+                body, code, curl_exit = answer if len(answer) == 3 else (*answer, 0)
+                if body is not None:
+                    Path(args[args.index("--output") + 1]).write_text(json.dumps(body), encoding="utf-8")
                 self.assertNotIn("secret-token", " ".join(args))  # the token never on the command line
                 self.assertEqual(kw.get("input"), "X-Api-Token: secret-token\n")
-                return subprocess.CompletedProcess(args, 0, code, "")
+                return subprocess.CompletedProcess(args, curl_exit, code, "")
             return subprocess.CompletedProcess(args, 0, "", "")
 
         out = io.StringIO()
         with mock.patch.dict(os.environ, env, clear=True), \
                 mock.patch.object(up.subprocess, "check_output", check_output), \
                 mock.patch.object(up.subprocess, "run", run), contextlib.redirect_stdout(out):
-            up.main()
+            try:
+                up.main()
+            except ValueError as error:
+                self.calls = calls
+                raise error
         return calls, out.getvalue()
 
     def test_no_secret_on_a_real_run_fails_naming_it_before_any_call(self):
@@ -152,6 +160,45 @@ class Main(unittest.TestCase):
         self.assertIn("refs/tags/curseforge-upload/v0.1.1", order[1])
         self.assertTrue(order[2].endswith("/projects/1859591/upload-file") and "NAG_Consumables-0.1.1.zip" in order[2])
         self.assertIn("file 777", out)
+
+
+
+class Failures(Main):
+    REAL = dict(Main.ENV, DRY_RUN="false", CF_API_TOKEN="secret-token")
+    VERSIONS = {"/game/versions": ([{"id": 13441, "name": "1.60.1"}], "200")}
+
+    def deletes(self):
+        return [c for c in self.calls if "DELETE" in c]
+
+    def test_a_refused_upload_says_why_and_releases_the_reservation(self):
+        answers = dict(self.VERSIONS, **{"/projects/1859591/upload-file": ({"errorMessage": "Invalid game version"}, "400")})
+        with self.assertRaisesRegex(ValueError, "HTTP 400.*Invalid game version.*reservation is released"):
+            self.run_main(self.REAL, answers)
+        self.assertEqual(len(self.deletes()), 1)
+        self.assertIn("git/refs/tags/curseforge-upload/v0.1.1", self.deletes()[0][-1])
+
+    def test_no_connection_releases_the_reservation(self):
+        answers = dict(self.VERSIONS, **{"/projects/1859591/upload-file": (None, "000", 7)})
+        with self.assertRaisesRegex(ValueError, "curl exit 7.*reservation is released"):
+            self.run_main(self.REAL, answers)
+        self.assertEqual(len(self.deletes()), 1)
+
+    def test_a_timeout_or_a_5xx_keeps_the_reservation(self):
+        for answer in ((None, "000", 28), ({"error": "busy"}, "503")):
+            answers = dict(self.VERSIONS, **{"/projects/1859591/upload-file": answer})
+            with self.assertRaisesRegex(ValueError, "outcome is unknown"):
+                self.run_main(self.REAL, answers)
+            self.assertEqual(self.deletes(), [])
+
+    def test_a_version_list_that_is_not_a_list_fails_cleanly(self):
+        with self.assertRaisesRegex(ValueError, "not a list of versions"):
+            self.run_main(self.REAL, {"/game/versions": ({"errorMessage": "maintenance"}, "200")})
+
+    def test_a_dry_run_warns_when_the_tag_is_already_reserved(self):
+        _, out = self.run_main(dict(Main.ENV, DRY_RUN="true"), ref_exists=True)
+        self.assertIn("already reserved", out)
+        _, out = self.run_main(dict(Main.ENV, DRY_RUN="true"), ref_exists=False)
+        self.assertNotIn("already reserved", out)
 
 
 if __name__ == "__main__":
