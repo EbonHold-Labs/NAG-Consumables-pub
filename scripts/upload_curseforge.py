@@ -78,6 +78,7 @@ class RequestFailed(ValueError):
 
 def curseforge_request(path, token, directory, *arguments):
     response = directory / "curseforge-response.json"
+    response.unlink(missing_ok=True)  # curl leaves the file as it was when no answer comes: never show an old one
     # The token goes through stdin as a header file: never in the URL, the command line or the log.
     result = subprocess.run([
         "curl", "-q", "--silent", "--show-error", "--max-time", "120", "--proto", "=https", "--header", "@-",
@@ -191,7 +192,7 @@ def main():
                 raise ValueError(f"{error} Nothing was uploaded; the reservation is released, so a re-run may retry.")
             raise ValueError(f"{error} The outcome is unknown: curseforge-upload/{tag} stays. Check the project's "
                              "files on CurseForge before deleting it to retry.")
-        file_id = result.get("id")
+        file_id = result.get("id") if isinstance(result, dict) else None
         if type(file_id) is not int or file_id <= 0:
             raise ValueError("CurseForge returned no file id. Check the project before retrying.")
         print(f"CurseForge accepted {tag} as file {file_id} (it is reviewed before it goes public).")

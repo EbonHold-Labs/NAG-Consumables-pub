@@ -179,9 +179,16 @@ class Failures(Main):
 
     def test_no_connection_releases_the_reservation(self):
         answers = dict(self.VERSIONS, **{"/projects/1859591/upload-file": (None, "000", 7)})
-        with self.assertRaisesRegex(ValueError, "curl exit 7.*reservation is released"):
+        with self.assertRaisesRegex(ValueError, "curl exit 7.*reservation is released") as caught:
             self.run_main(self.REAL, answers)
         self.assertEqual(len(self.deletes()), 1)
+        self.assertNotIn("13441", str(caught.exception))  # the version list's answer is not shown as the reason
+
+    def test_an_upload_answer_that_is_not_an_object_fails_cleanly(self):
+        answers = dict(self.VERSIONS, **{"/projects/1859591/upload-file": ([], "200")})
+        with self.assertRaisesRegex(ValueError, "no file id"):
+            self.run_main(self.REAL, answers)
+        self.assertEqual(self.deletes(), [])
 
     def test_a_timeout_or_a_5xx_keeps_the_reservation(self):
         for answer in ((None, "000", 28), ({"error": "busy"}, "503")):
