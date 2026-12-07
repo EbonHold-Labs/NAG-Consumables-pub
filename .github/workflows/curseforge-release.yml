@@ -1,0 +1,44 @@
+name: Publish release to CurseForge
+
+# A published release's own ZIP goes to CurseForge project 1859591 as it is (never rebuilt). A manual run defaults to a
+# dry run: it checks the package, resolves the game version (when the secret is set) and prints the upload payload.
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published GitHub release tag, such as v0.1.1
+        required: true
+        type: string
+      dry_run:
+        description: Check and print the upload, upload nothing
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: curseforge-${{ github.event.release.tag_name || inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.event_name == 'release' || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write # the curseforge-upload/<tag> ref that makes each upload happen once
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - name: Verify the release ZIP and upload it to CurseForge
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+          CURSEFORGE_PROJECT_ID: "1859591"
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+        run: python3 scripts/upload_curseforge.py
